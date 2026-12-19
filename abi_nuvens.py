@@ -171,7 +171,8 @@ def processar_hora(hora, lat0, lon0):
     bcm_m = np.ma.array(ds.variables["BCM"][sy, sx])
     bcm_valido = ~np.ma.getmaskarray(bcm_m)
     bcm = np.ma.filled(bcm_m, 0).astype(float)
-    inicio = tempo_do_arquivo(k_mask)
+    # O Worker exige segundos = 0; a NOAA grava o inicio com segundos (ex.: 12:00:20).
+    inicio = tempo_do_arquivo(k_mask).replace(second=0, microsecond=0)
     ds.close()
 
     temp_c = dqf = None
