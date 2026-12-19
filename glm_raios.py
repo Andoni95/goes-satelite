@@ -200,7 +200,8 @@ def main():
         lons = np.concatenate([x[1] for x in flashes[b]]) if flashes.get(b) else np.array([])
         if lats.size:
             d = km(lat0, lon0, lats, lons)
-            f20, f50, f100 = (int((d <= x).sum()) for x in (20, 50, 100))
+            # flashes_20km guarda a contagem ate 25 km (nome historico).
+            f20, f50, f100 = (int((d <= x).sum()) for x in (25, 50, 100))
             perto = float(d[d <= 100].min()) if f100 else None
         else:
             f20 = f50 = f100 = 0
