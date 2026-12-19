@@ -27,6 +27,8 @@ ESPERA_MIN = 12              # a NOAA publica a varredura poucos minutos depois
 JANELA_H = 3                 # reprocessa horas sinoticas dos ultimos 3 h
 SEMIJANELA_PIX = 45          # 45 pixels de ~2 km = 90 km de lado para cada lado
 TOPO_FRIO_C = -40.0          # topo mais frio que isso = nuvem muito alta
+BAIXA_M = 2000.0             # topo < 2 km acima do solo = nuvem baixa
+ALTA_M = 6000.0              # topo >= 6 km acima do solo = nuvem alta
 E2 = 0.00669438
 
 
@@ -115,6 +117,29 @@ def estatisticas(d, bcm, bcm_valido, temp_c, dqf):
     return res
 
 
+def camadas(d, bcm, bcm_valido, ht_m, dqf_ht, altitude_m, cloud_frac_25):
+    """Fracao do ceu (0..1) com nuvem baixa/media/alta em 25 km.
+    ht_m: altura do topo (m acima do mar). Usa pixels nublados com altura
+    valida (qualidade boa ou degradada). Retorna None se nao houver."""
+    sel = ((d <= 25) & bcm_valido & (bcm == 1) & np.isfinite(ht_m)
+           & (dqf_ht <= 1))
+    n = int(sel.sum())
+    if n < 5 or cloud_frac_25 is None:
+        return None
+    agl = ht_m[sel] - altitude_m
+    baixa = agl < BAIXA_M
+    alta = agl >= ALTA_M
+    media = ~baixa & ~alta
+    topo_baixas = float(np.median(agl[baixa])) if baixa.any() else None
+    return {
+        "low": round(cloud_frac_25 * float(baixa.mean()), 3),
+        "mid": round(cloud_frac_25 * float(media.mean()), 3),
+        "high": round(cloud_frac_25 * float(alta.mean()), 3),
+        "low_top_m": None if topo_baixas is None else round(topo_baixas),
+        "n_h": n,
+    }
+
+
 # ---------- NOAA ----------
 
 def listar(produto, t):
@@ -150,7 +175,7 @@ def abrir(chave):
     return netCDF4.Dataset("mem.nc", memory=r.content)
 
 
-def processar_hora(hora, lat0, lon0):
+def processar_hora(hora, lat0, lon0, altitude_m=0.0):
     k_mask = arquivo_da_hora("ABI-L2-ACMF", hora)
     if not k_mask:
         print(f"  {hora:%d/%m %H}Z: mascara de nuvens ainda nao publicada")
@@ -187,10 +212,36 @@ def processar_hora(hora, lat0, lon0):
         print(f"  {hora:%d/%m %H}Z: temperatura do topo ainda nao publicada "
               "(envia so a cobertura; a proxima rodada completa)")
 
+    # altura do topo (para separar nuvens baixas, medias e altas)
+    ht_m = dqf_ht = None
+    k_ht = arquivo_da_hora("ABI-L2-ACHAF", hora)
+    if k_ht:
+        ds3 = abrir(k_ht)
+        if "HT" in ds3.variables:
+            h_m = np.ma.array(ds3.variables["HT"][sy, sx])
+            ht_m = np.ma.filled(h_m.astype(float), np.nan)
+            dqf_ht = np.ma.filled(
+                np.ma.array(ds3.variables["DQF"][sy, sx]), 3)
+        else:
+            print("  produto de altura sem a variavel HT: "
+                  + ", ".join(sorted(ds3.variables.keys())[:12]))
+        ds3.close()
+    else:
+        print(f"  {hora:%d/%m %H}Z: altura do topo ainda nao publicada "
+              "(a proxima rodada completa)")
+
     est = estatisticas(d, bcm, bcm_valido, temp_c, dqf)
     if est["cloud_frac_25km"] is None:
         print(f"  {hora:%d/%m %H}Z: sem pixels validos")
         return None
+
+    det = {"pix25": est["_n25"], "pix50": est["_n50"],
+           "pix_topo_bom": est["_boas"]}
+    if ht_m is not None:
+        cam = camadas(d, bcm, bcm_valido, ht_m, dqf_ht, altitude_m,
+                      est["cloud_frac_25km"])
+        if cam:
+            det.update(cam)
 
     return {
         "scan_start_utc": inicio.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
@@ -198,8 +249,7 @@ def processar_hora(hora, lat0, lon0):
         "cloud_frac_50km": est["cloud_frac_50km"],
         "cold_top_frac_50km": est["cold_top_frac_50km"],
         "min_top_temp_c": est["min_top_temp_c"],
-        "details": {"pix25": est["_n25"], "pix50": est["_n50"],
-                    "pix_topo_bom": est["_boas"]},
+        "details": det,
     }
 
 
@@ -234,6 +284,7 @@ def main():
         return 1
     print(f"::add-mask::{lat0}")
     print(f"::add-mask::{lon0}")
+    altitude = float(st.get("altitude_m") or 0.0)
 
     agora = datetime.now(timezone.utc)
     horas = horas_alvo(agora)
@@ -243,7 +294,7 @@ def main():
 
     enviados = 0
     for hora in sorted(horas):
-        corpo = processar_hora(hora, float(lat0), float(lon0))
+        corpo = processar_hora(hora, float(lat0), float(lon0), altitude)
         if corpo is None:
             continue
         r = pedir("POST", f"{url}/api/satellite/cloud", headers=cab, json=corpo)
