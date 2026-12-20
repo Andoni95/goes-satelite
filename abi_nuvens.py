@@ -24,7 +24,7 @@ import requests
 BUCKET = "https://noaa-goes19.s3.amazonaws.com"
 HORAS_SINOTICAS = (0, 12, 18)
 ESPERA_MIN = 12              # a NOAA publica a varredura poucos minutos depois
-JANELA_H = 3                 # reprocessa horas sinoticas dos ultimos 3 h
+JANELA_H = 7                 # reprocessa horas sinoticas das ultimas 7 h
 SEMIJANELA_PIX = 45          # 45 pixels de ~2 km = 90 km de lado para cada lado
 TOPO_FRIO_C = -40.0          # topo mais frio que isso = nuvem muito alta
 BAIXA_M = 2000.0             # topo < 2 km acima do solo = nuvem baixa
@@ -78,6 +78,29 @@ def latlon_janela(ix, iy, n, H, req, rpol, lon0, xs, ys):
                               / np.sqrt((H - sx) ** 2 + sy ** 2)))
     lo = np.degrees(lon0 - np.arctan(sy / (H - sx)))
     return sx_, sy_, la, lo
+
+
+def indices_na_grade(la, lo, H, req, rpol, lon0, xs, ys):
+    """Para cada ponto (la, lo) devolve o indice do pixel mais proximo numa
+    grade (xs, ys) qualquer. Serve para produtos com resolucao diferente."""
+    phi, lam = np.radians(la), np.radians(lo)
+    phic = np.arctan((rpol ** 2 / req ** 2) * np.tan(phi))
+    rc = rpol / np.sqrt(1 - E2 * np.cos(phic) ** 2)
+    sx = H - rc * np.cos(phic) * np.cos(lam - lon0)
+    sy = -rc * np.cos(phic) * np.sin(lam - lon0)
+    sz = rc * np.sin(phic)
+    y = np.arctan(sz / sx)
+    x = np.arcsin(-sy / np.sqrt(sx * sx + sy * sy + sz * sz))
+
+    def mais_proximo(v, grade):
+        g = np.asarray(grade, dtype=float)
+        ordem = np.argsort(g)
+        gs = g[ordem]
+        i = np.clip(np.searchsorted(gs, v), 1, len(gs) - 1)
+        esq = np.abs(v - gs[i - 1]) <= np.abs(gs[i] - v)
+        return ordem[np.where(esq, i - 1, i)]
+
+    return mais_proximo(y, ys), mais_proximo(x, xs)
 
 
 def dist_km(lat0, lon0, la, lo):
@@ -218,10 +241,22 @@ def processar_hora(hora, lat0, lon0, altitude_m=0.0):
     if k_ht:
         ds3 = abrir(k_ht)
         if "HT" in ds3.variables:
-            h_m = np.ma.array(ds3.variables["HT"][sy, sx])
+            # este produto pode ter resolucao diferente da mascara:
+            # usa a grade dele, ponto a ponto
+            p3 = ds3.variables["goes_imager_projection"]
+            H3 = p3.perspective_point_height + p3.semi_major_axis
+            xs3 = np.asarray(ds3.variables["x"][:], dtype=float)
+            ys3 = np.asarray(ds3.variables["y"][:], dtype=float)
+            iy3, ix3 = indices_na_grade(
+                la, lo, H3, p3.semi_major_axis, p3.semi_minor_axis,
+                math.radians(p3.longitude_of_projection_origin), xs3, ys3)
+            y0, y1 = int(iy3.min()), int(iy3.max()) + 1
+            x0, x1 = int(ix3.min()), int(ix3.max()) + 1
+            h_bloco = np.ma.array(ds3.variables["HT"][y0:y1, x0:x1])
+            q_bloco = np.ma.array(ds3.variables["DQF"][y0:y1, x0:x1])
+            h_m = h_bloco[iy3 - y0, ix3 - x0]
             ht_m = np.ma.filled(h_m.astype(float), np.nan)
-            dqf_ht = np.ma.filled(
-                np.ma.array(ds3.variables["DQF"][sy, sx]), 3)
+            dqf_ht = np.ma.filled(q_bloco[iy3 - y0, ix3 - x0], 3)
         else:
             print("  produto de altura sem a variavel HT: "
                   + ", ".join(sorted(ds3.variables.keys())[:12]))
